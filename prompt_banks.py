@@ -1,4 +1,10 @@
-"""Draft clinical prompts. Each class has three lines of five visual properties."""
+"""Load the COVID and FIVES description banks."""
+
+from pathlib import Path
+
+DESCRIPTION_DIR = (
+    Path(__file__).resolve().parent / "modeling" / "vlms" / "evaluation_descriptions"
+)
 
 PROPERTIES = {
     "COVID": (
@@ -89,3 +95,46 @@ def candidate_bank(task, classes):
             for block in blocks
         ]
     return bank
+
+
+def load_candidate_bank(task, classes):
+    path = DESCRIPTION_DIR / f"{task.lower()}_descriptions.txt"
+    sections = {}
+    name = None
+
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            name = line[1:-1]
+            if name in sections:
+                raise ValueError(f"Repeated class in {path}: {name}")
+            sections[name] = {}
+            continue
+
+        prop, values = line.split(": ", 1)
+        if name is None or prop in sections[name]:
+            raise ValueError(f"Invalid property row in {path}: {line}")
+        candidates = [value.strip() for value in values.split(" | ")]
+        if not all(candidates):
+            raise ValueError(f"Empty description in {path}: {name}/{prop}")
+        candidates = [
+            s if s.endswith((".", "?", "!")) else s + "." for s in candidates
+        ]
+        if len(candidates) < 5 or len(set(candidates)) != len(candidates):
+            raise ValueError(f"{name}/{prop} needs five or more distinct descriptions.")
+        sections[name][prop] = candidates
+
+    if set(sections) != set(classes):
+        raise ValueError(f"Expected these classes in {path}: {classes}")
+
+    expected = {p for block in PROPERTIES[task] for p in block}
+    for name, rows in sections.items():
+        if set(rows) != expected:
+            raise ValueError(f"Expected these properties for {name}: {sorted(expected)}")
+
+    return {
+        name: [[sections[name][p] for p in block] for block in PROPERTIES[task]]
+        for name in classes
+    }
