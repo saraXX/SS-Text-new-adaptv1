@@ -174,9 +174,7 @@ def audit_prompts(task, classes, bank, encode, frozen):
                 status = "frozen"
             else:
                 if len(family) != 5:
-                    raise ValueError(
-                        f"Expected five properties for {name}, block {block + 1}."
-                    )
+                    raise ValueError(f"Expected five properties for {name}, block {block + 1}.")
                 options = [
                     expand(phrases, prop, task)
                     for phrases, prop in zip(family, props)
@@ -195,9 +193,7 @@ def audit_prompts(task, classes, bank, encode, frozen):
 
             sets = [low, *high]
             if len(sets) != 6 or any(len(set(group)) != 5 for group in sets):
-                raise ValueError(
-                    f"Expected six sets of five distinct descriptions for {name}."
-                )
+                raise ValueError(f"Expected six sets of five distinct descriptions for {name}.")
 
             selected[name].append({"low": low, "high": high})
             stats = [encode(group) for group in sets]
