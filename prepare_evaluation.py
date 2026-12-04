@@ -1,11 +1,10 @@
-"""Audit both prompt banks and run the requested SS-Text evaluation."""
+"""Audit both prompt banks and run the SS-Text evaluation."""
 
 import argparse
 import gc
 import hashlib
 import json
 import os
-from itertools import combinations, product
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.request import urlretrieve
@@ -13,14 +12,13 @@ from urllib.request import urlretrieve
 import numpy as np
 import pandas as pd
 
-from evaluate_plan import CONDITIONS, evaluate
-from prompt_banks import PROPERTIES, candidate_bank
+from evaluate_plan import evaluate
+from prompt_banks import load_candidate_bank
 
 TASKS = {
     "COVID": ("covid", "convirt", "tawsifurrahman/covid19-radiography-database"),
     "FIVES": ("FIVES", "flair", "nikitamanaenkov/fundus-image-dataset-for-vessel-segmentation"),
 }
-PAIRS = np.triu_indices(5, 1)
 
 
 def load_model(task, vlm, setting, device):
@@ -66,133 +64,42 @@ def encode(model, phrases, device):
     from torch.nn.functional import normalize
 
     tokenizer = model.text_model.tokenizer
-    batch = tokenizer(phrases, padding=True, truncation=False, return_tensors="pt")
-    tokens = batch["attention_mask"].sum(dim=1).numpy()
+    batch = tokenizer(
+        list(phrases), padding=False, truncation=False, return_attention_mask=True
+    )
+    lengths = np.array([len(ids) for ids in batch["input_ids"]], dtype=np.int64)
+    if lengths.max() > tokenizer.model_max_length:
+        raise ValueError("A description exceeds the tokenizer limit.")
 
-    if tokens.max() > tokenizer.model_max_length:
-        raise ValueError("A candidate exceeds the tokenizer limit.")
-
+    result = [None] * len(phrases)
     with torch.inference_mode():
-        embeddings = model.text_model(
-            batch["input_ids"].to(device),
-            batch["attention_mask"].to(device),
-        ).float()
-        embeddings = normalize(embeddings, dim=-1).cpu().numpy()
+        for length in np.unique(lengths):
+            idx = np.flatnonzero(lengths == length).tolist()
+            input_ids = torch.tensor(
+                [batch["input_ids"][i] for i in idx],
+                dtype=torch.long,
+                device=device,
+            )
+            attention_mask = torch.tensor(
+                [batch["attention_mask"][i] for i in idx],
+                dtype=torch.long,
+                device=device,
+            )
+            vectors = model.text_model(input_ids, attention_mask).float()
+            vectors = normalize(vectors, dim=-1).cpu().numpy()
+            for i, vector in zip(idx, vectors):
+                result[i] = vector
 
     words = np.array([len(p.split()) for p in phrases])
-    return embeddings, words, tokens
-
-
-def agreement(vectors):
-    return float((vectors @ vectors.T)[PAIRS].mean())
-
-
-def select_family(rows):
-    by_property = []
-    for vectors, words, tokens in rows:
-        similarity = vectors @ vectors.T
-        options = {}
-        for combo in combinations(range(len(words)), 5):
-            idx = np.array(combo)
-            score = similarity[idx[PAIRS[0]], idx[PAIRS[1]]].mean()
-            if 0.75 <= score <= 0.95:
-                length = (int(words[idx].sum()), int(tokens[idx].max()))
-                for first in combo:
-                    options.setdefault(length, {}).setdefault(first, combo)
-        by_property.append(options)
-
-    if any(not options for options in by_property):
-        return None, "High outside agreement range"
-
-    common = sorted(set.intersection(*(set(options) for options in by_property)))
-    if not common:
-        return None, "High lengths do not match"
-
-    for word_count, max_tokens in common:
-        choices = [options[word_count, max_tokens] for options in by_property]
-        for anchors in product(*choices):
-            if sum(row[1][i] for row, i in zip(rows, anchors)) != word_count:
-                continue
-            if max(row[2][i] for row, i in zip(rows, anchors)) != max_tokens:
-                continue
-
-            low = np.stack([row[0][i] for row, i in zip(rows, anchors)])
-            if 0.35 <= agreement(low) <= 0.50:
-                return [
-                    [i, *(j for j in options[i] if i != j)]
-                    for options, i in zip(choices, anchors)
-                ], "pass"
-
-    return None, "No Low with matching lengths and agreement"
+    return np.stack(result), words, lengths
 
 
 def audit_prompts(model, task, classes, bank, device, frozen):
-    report, selected, prototypes = [], {}, []
+    from prompt_recalibration import audit_prompts as recalibrate
 
-    for name in classes:
-        if len(bank[name]) != 3:
-            raise ValueError(f"Expected three families for {name}")
-
-        selected[name] = []
-        class_prototypes = []
-        for block, phrases in enumerate(bank[name]):
-            if len(phrases) != 5 or any(
-                len(set(group)) != len(group) or len(group) < 5
-                for group in phrases
-            ):
-                raise ValueError(
-                    f"Expected five properties with distinct prompts for {name}"
-                )
-            if frozen and any(len(group) != 5 for group in phrases):
-                raise ValueError("A frozen High set must contain exactly five prompts.")
-
-            measured = [encode(model, group, device) for group in phrases]
-            if frozen:
-                indices, status = [list(range(5)) for _ in phrases], "frozen"
-            else:
-                indices, status = select_family(measured)
-                if indices is None:
-                    indices = [list(range(5)) for _ in phrases]
-
-            selected[name].append([
-                [group[i] for i in ids]
-                for group, ids in zip(phrases, indices)
-            ])
-
-            high = [
-                tuple(x[ids] for x in row)
-                for row, ids in zip(measured, indices)
-            ]
-            low = tuple(np.stack([row[i][0] for row in high]) for i in range(3))
-            sets = [low, *high]
-            lengths = [(int(words.sum()), int(tokens.max())) for _, words, tokens in sets]
-            properties = PROPERTIES[task][block]
-            class_prototypes.append(np.stack([
-                vectors.mean(axis=0) for vectors, _, _ in sets
-            ]))
-
-            for j, (vectors, _, _) in enumerate(sets):
-                score = agreement(vectors)
-                lo, hi = (0.35, 0.50) if j == 0 else (0.75, 0.95)
-                report.append({
-                    "dataset": task,
-                    "class": name,
-                    "block": block + 1,
-                    "condition": CONDITIONS[j],
-                    "property": "|".join(properties) if j == 0 else properties[j - 1],
-                    "words": lengths[j][0],
-                    "max_tokens": lengths[j][1],
-                    "agreement": score,
-                    "agreement_ok": lo <= score <= hi,
-                    "lengths_match": len(set(lengths)) == 1,
-                    "selection": status,
-                })
-
-        prototypes.append(class_prototypes)
-
-    # Axes are block, Low/High condition, class, and embedding dimension.
-    text = np.asarray(prototypes, dtype=np.float32).transpose(1, 2, 0, 3)
-    return text, pd.DataFrame(report), selected
+    return recalibrate(
+        task, classes, bank, lambda phrases: encode(model, phrases, device), frozen
+    )
 
 
 def load_splits(task, source, settings, classes, data_root, folder):
@@ -226,7 +133,7 @@ def load_splits(task, source, settings, classes, data_root, folder):
         if len(roots) != 1:
             raise ValueError(f"Expected one dataset root containing {sample}; found {roots}")
 
-        # The original image transforms identify the modality from the path.
+        # The image transforms identify the modality from the path.
         modality = "CXR" if task == "COVID" else "Ophthalmology"
         root = Path("downloaded_data") / modality / task
         root.parent.mkdir(parents=True, exist_ok=True)
@@ -295,6 +202,7 @@ def main():
     )
     parser.add_argument("--out", type=Path, default=Path("evaluation_plan"))
     parser.add_argument("--data-root", type=Path)
+    parser.add_argument("--task", choices=tuple(TASKS))
     args = parser.parse_args()
 
     import torch
@@ -302,9 +210,15 @@ def main():
 
     dest = args.out / args.mode
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(
+        "Encoder device:",
+        torch.cuda.get_device_name(0) if device == "cuda" else "CPU",
+        flush=True,
+    )
     combined, completed = {}, []
 
-    for task, (prefix, vlm, source) in TASKS.items():
+    tasks = {args.task: TASKS[args.task]} if args.task else TASKS
+    for task, (prefix, vlm, source) in tasks.items():
         print(f"\n=== {task}: {args.mode} ===", flush=True)
         folder = dest / task.lower()
         folder.mkdir(parents=True, exist_ok=True)
@@ -329,7 +243,7 @@ def main():
                     )
                 bank = payload["prompts"]
             else:
-                bank = candidate_bank(task, classes)
+                bank = load_candidate_bank(task, classes)
 
             model, cfg = load_model(task, vlm, settings[0], device)
             text, audit, selected = audit_prompts(
@@ -401,7 +315,7 @@ def main():
 
     print(f"Completed: {', '.join(completed) or 'none'}")
     print(f"Reports: {dest.resolve()}")
-    if len(completed) != len(TASKS):
+    if len(completed) != len(tasks):
         raise SystemExit(1)
 
 
